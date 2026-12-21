@@ -83,6 +83,8 @@ testthat::test_that("createDisturbanceList: basic structure, subsetting, and com
 
 testthat::test_that("createDisturbanceList: uses on-disk cached shapefiles on second run", {
   skip_on_cran()
+  # saved layers are read back only when reproducible.useCache is TRUE (the default)
+  withr::local_options(reproducible.useCache = TRUE)
   
   rtm <- rast(nrows = 5, ncols = 5, xmin = 0, xmax = 50, ymin = 0, ymax = 50, vals = 1)
   crs(rtm) <- "EPSG:3857"
@@ -120,24 +122,15 @@ testthat::test_that("createDisturbanceList: uses on-disk cached shapefiles on se
   out1 <- f(DT, dest, sa, saName, rtm, FALSE)
   expect_equal(calls$n, 1L)
   
-  # Compute the exact cached shapefile path that the function will check
-  DN <- "forestry"; DC <- "cutblocks"; CTS <- "HIGH"; index <- 1L
-  flName <- paste(saName, DN, DC, CTS, index, sep = "_")
-  intDir <- file.path(dest, flName)
-  saDigest <- digest::digest(sa)
-  fullFlName <- file.path(intDir, paste0(flName, "_", saDigest, ".shp"))
-  
-  # If for any reason terra didn't actually create it, ensure it exists now
-  if (!file.exists(fullFlName)) {
-    dir.create(intDir, recursive = TRUE, showWarnings = FALSE)
-    sf::st_write(sf::st_as_sf(out1$forestry$cutblocks), fullFlName,
-                 delete_layer = TRUE, quiet = TRUE)
-  }
-  expect_true(file.exists(fullFlName))
-  
-  # Second call with identical inputs: should NOT call prepInputs again
+  # the first call wrote the layer once
+  written <- list.files(dest, "[.]shp$", recursive = TRUE)
+  expect_length(written, 1L)
+
+  # Second call with identical inputs: it finds the layer the first call wrote, under the same name,
+  # so it does not call prepInputs again, nor write the layer under another name
   out2 <- f(DT, dest, sa, saName, rtm, FALSE)
   expect_equal(calls$n, 1L)
+  expect_identical(list.files(dest, "[.]shp$", recursive = TRUE), written)
   
   # Sanity: same geometry
   expect_equal(nrow(out1$forestry$cutblocks), nrow(out2$forestry$cutblocks))
@@ -515,3 +508,187 @@ testthat::test_that("createDisturbanceList: .mif tiles are rasterized by their v
   testthat::expect_equal(vals[colX > 50], rep(20, sum(colX > 50)))
 })
 
+
+# The tests below call createDisturbanceList() with square study areas, each made fresh, and a
+# stand-in for prepInputs() that returns the study area's extent as the layer, so a saved layer
+# shows which study area it was prepared for. A layer set in `src$layer` replaces it, as if the
+# source data had changed.
+squareSA <- function(size, crs = "EPSG:3857") {
+  sa <- terra::as.polygons(terra::ext(0, size, 0, size))
+  terra::crs(sa) <- crs
+  sa
+}
+cacheKeyFixture <- function() {
+  # the tests that use it expect saved layers to be read back, as with the default
+  # reproducible.useCache = TRUE; a test can set the option again after calling it
+  withr::local_options(list(reproducible.useCache = TRUE), .local_envir = parent.frame())
+  rtm <- terra::rast(nrows = 5, ncols = 5, xmin = 0, xmax = 5000, ymin = 0, ymax = 5000, vals = 1)
+  terra::crs(rtm) <- "EPSG:3857"
+  row <- function(URL = "vec:CB", fileName = NA_character_) {
+    data.table::data.table(dataName = "forestry", dataClass = "cutblocks", classToSearch = "",
+                           fieldToSearch = "", URL = URL, fileName = fileName, dataType = "shapefile")
+  }
+  DT <- row()
+  dest <- tempfile("dlK_")
+  dir.create(dest)
+  calls <- new.env(parent = emptyenv())
+  calls$n <- 0L
+  src <- new.env(parent = emptyenv())
+  fake_prep <- function(url, ..., studyArea, rasterToMatch, destinationPath, fun, overwrite = FALSE) {
+    calls$n <- calls$n + 1L
+    if (!is.null(src$layer)) {
+      src$layer
+    } else if (is.null(studyArea)) {
+      squareSA(5000)
+    } else {
+      terra::as.polygons(terra::ext(studyArea), crs = terra::crs(studyArea))
+    }
+  }
+  fake_check <- function(p, create = FALSE) {
+    if (create && !dir.exists(p)) dir.create(p, TRUE)
+    normalizePath(p, winslash = "/", mustWork = FALSE)
+  }
+  f <- createDisturbanceList
+  mockery::stub(f, "prepInputs", fake_prep)
+  mockery::stub(f, "checkPath", fake_check)
+  list(f = f, DT = DT, row = row, rtm = rtm, calls = calls, src = src,
+       dest = dest, shp = function() list.files(dest, "[.]shp$", recursive = TRUE))
+}
+layerArea <- function(lay) terra::expanse(lay, transform = FALSE)
+
+test_that("createDisturbanceList() finds its saved layers after terra calls on the study area", {
+  skip_on_cran()
+  k <- cacheKeyFixture()
+  sa <- squareSA(5000)
+  k$f(k$DT, k$dest, sa, "UT", k$rtm, FALSE)
+  written <- k$shp()
+  expect_length(written, 1L)
+
+  # use the study area as other modules and prepInputs() do, then call again
+  invisible(terra::crs(sa))
+  invisible(terra::expanse(sa))
+  invisible(terra::project(sa, "EPSG:4326"))
+  invisible(terra::crop(sa, terra::ext(0, 10, 0, 10)))
+  k$f(k$DT, k$dest, sa, "UT", k$rtm, FALSE)
+  # and with another object of the same geometry and CRS
+  k$f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE)
+  expect_equal(k$calls$n, 1L)
+  expect_identical(k$shp(), written)
+})
+
+test_that("createDisturbanceList() prepares the layers again for another geometry or a reprojected study area", {
+  skip_on_cran()
+  k <- cacheKeyFixture()
+  k$f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE)
+  k$f(k$DT, k$dest, squareSA(50), "UT", k$rtm, FALSE)
+  # the same square in another CRS, so with other coordinates
+  k$f(k$DT, k$dest, terra::project(squareSA(5000), "EPSG:3005"), "UT", k$rtm, FALSE)
+  expect_equal(k$calls$n, 3L)
+  expect_length(k$shp(), 3L)
+})
+
+test_that("createDisturbanceList() prepares the layers again for another rasterToMatch", {
+  skip_on_cran()
+  k <- cacheKeyFixture()
+  k$f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE)
+  # the same extent and CRS, at another resolution
+  rtm2 <- terra::rast(nrows = 10, ncols = 10, xmin = 0, xmax = 5000, ymin = 0, ymax = 5000, vals = 1)
+  terra::crs(rtm2) <- "EPSG:3857"
+  k$f(k$DT, k$dest, squareSA(5000), "UT", rtm2, FALSE)
+  expect_equal(k$calls$n, 2L)
+  expect_length(k$shp(), 2L)
+})
+
+test_that("createDisturbanceList() prepares a layer again when the URL or file name of its row changes", {
+  skip_on_cran()
+  k <- cacheKeyFixture()
+  k$f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE)
+  k$f(k$row(URL = "vec:CB2"), k$dest, squareSA(5000), "UT", k$rtm, FALSE)
+  k$f(k$row(fileName = "cutblocks.gpkg"), k$dest, squareSA(5000), "UT", k$rtm, FALSE)
+  expect_equal(k$calls$n, 3L)
+  expect_length(k$shp(), 3L)
+})
+
+test_that("createDisturbanceList() gives a smaller study area of the same name its own layers", {
+  skip_on_cran()
+  k <- cacheKeyFixture()
+  k$f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE)
+  small <- k$f(k$DT, k$dest, squareSA(50), "UT", k$rtm, FALSE)
+  expect_equal(terra::expanse(small$forestry$cutblocks, transform = FALSE), 50 * 50)
+})
+
+test_that("createDisturbanceList() saves and finds its layers without a study area", {
+  skip_on_cran()
+  k <- cacheKeyFixture()
+  k$f(k$DT, k$dest, NULL, "UT", k$rtm, FALSE)
+  out <- k$f(k$DT, k$dest, NULL, "UT", k$rtm, FALSE)
+  expect_equal(k$calls$n, 1L)
+  expect_length(k$shp(), 1L)
+  expect_s4_class(out$forestry$cutblocks, "SpatVector")
+})
+
+test_that("createDisturbanceList() reads a saved layer back when reproducible.useCache is TRUE", {
+  skip_on_cran()
+  withr::local_options(reproducible.useCache = TRUE)
+  k <- cacheKeyFixture()
+  k$f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE)
+  # the source changes, the inputs do not: the saved layer is returned
+  k$src$layer <- squareSA(50)
+  out <- k$f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE)
+  expect_equal(k$calls$n, 1L)
+  expect_equal(layerArea(out$forestry$cutblocks), 5000 * 5000)
+})
+
+test_that("createDisturbanceList() neither reads nor writes saved layers when reproducible.useCache is FALSE", {
+  skip_on_cran()
+  k <- cacheKeyFixture()
+  # count the digests: no key is computed when saved layers are not used
+  digests <- 0L
+  f <- k$f
+  mockery::stub(f, "reproducible::.robustDigest", function(...) {
+    digests <<- digests + 1L
+    reproducible::.robustDigest(...)
+  })
+  f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE)
+  written <- k$shp()
+  expect_gt(digests, 0L)
+  digests <- 0L
+  withr::local_options(reproducible.useCache = FALSE)
+  # the source changes, the inputs do not: the layer is prepared again, and the saved one is kept
+  k$src$layer <- squareSA(50)
+  expect_message(
+    out <- f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE),
+    "reproducible.useCache is FALSE, creating without saving", fixed = TRUE
+  )
+  expect_equal(digests, 0L)
+  expect_equal(k$calls$n, 2L)
+  expect_equal(layerArea(out$forestry$cutblocks), 50 * 50)
+  expect_equal(layerArea(terra::vect(file.path(k$dest, written))), 5000 * 5000)
+  # and a layer for another study area is not saved
+  f(k$DT, k$dest, squareSA(500), "UT", k$rtm, FALSE)
+  expect_equal(k$calls$n, 3L)
+  expect_identical(k$shp(), written)
+})
+
+test_that("createDisturbanceList() prepares and replaces a saved layer when reproducible.useCache is \"overwrite\"", {
+  skip_on_cran()
+  k <- cacheKeyFixture()
+  k$f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE)
+  written <- k$shp()
+  withr::local_options(reproducible.useCache = "overwrite")
+  # the source changes, the inputs do not: the layer is prepared again and saved in place of the old
+  k$src$layer <- squareSA(50)
+  expect_message(
+    out <- k$f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE),
+    "reproducible.useCache is \"overwrite\", creating again", fixed = TRUE
+  )
+  expect_equal(k$calls$n, 2L)
+  expect_equal(layerArea(out$forestry$cutblocks), 50 * 50)
+  expect_identical(k$shp(), written)
+  expect_equal(layerArea(terra::vect(file.path(k$dest, written))), 50 * 50)
+  # a layer prepared again with no features is not saved, and the old one is removed
+  k$src$layer <- squareSA(50)[0, ]
+  k$f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE)
+  expect_equal(k$calls$n, 3L)
+  expect_length(list.files(k$dest, recursive = TRUE), 0L)
+})

@@ -9,7 +9,27 @@ createDisturbanceList <- function(DT,
   # 2. Make the layer, reproj to RTM, crop to SA
   # 3. Out the classToSearch lapply and merge/union the layers to a common dataClass
   # 4. Return all layers without other union
-    
+
+  # Each layer saved below is named by a key built from the study area, rasterToMatch and the row of
+  # DT that makes it, so that a later call with the same inputs finds it, and a call with any of them
+  # changed prepares the layer again. digest::digest() of a SpatVector cannot serve: it depends only
+  # on which terra functions were called on the object, not on its geometry.
+  # keyVersion is part of the key: bump it with any change to how a saved layer is prepared (e.g.,
+  # how its features are repaired or selected), so that layers saved by older code are not read back.
+  keyVersion <- 1L
+  # reproducible.useCache: TRUE (the default) reads a saved layer back when it exists; "overwrite"
+  # prepares the layer again and replaces the saved one; FALSE (e.g., when another tool does the
+  # caching) prepares the layer and neither reads nor writes a saved one (a prepared layer is
+  # returned as it is, not read back from the file written), so no key is computed: digesting a
+  # rasterToMatch held in a file can mean reading the whole file.
+  useCache <- getOption("reproducible.useCache", TRUE)
+  useSaved <- !isFALSE(useCache)
+  readSaved <- useSaved && !identical(useCache, "overwrite")
+  if (useSaved) {
+    saKey <- reproducible::.robustDigest(studyArea)
+    rtmKey <- reproducible::.robustDigest(rasterToMatch)
+  }
+
   disturbanceList <- lapply(unique(DT[["dataName"]]), function(DN){
     dataClassDT <- lapply(unique(DT[["dataClass"]]), function(DC){
       classSearchDT <- lapply(unique(DT[["classToSearch"]]), function(CTS){
@@ -45,11 +65,29 @@ createDisturbanceList <- function(DT,
           intDir <- checkPath(file.path(destinationPath, flName),
                               create = TRUE)
 
-          saDigest <- digest::digest(studyArea)
-          fullFlName <- file.path(intDir, paste0(flName, "_", saDigest, ".shp"))
-          
-          if (!file.exists(fullFlName)){
-            message(paste0(flName, " doesn't exist, creating..."))
+          if (useSaved) {
+            # .robustDigest() of a list gives one digest per element: these are combined into one
+            layerKey <- reproducible::.robustDigest(
+              c(keyVersion, saKey, rtmKey, unlist(reproducible::.robustDigest(as.list(subDT))))
+            )
+            fullFlName <- file.path(intDir, paste0(flName, "_", layerKey, ".shp"))
+            if (identical(useCache, "overwrite")) {
+              # Remove the saved layer (all its files) before preparing it again: a layer prepared
+              # with no features is not saved, and the old one must not be left to be read back
+              savedFiles <- list.files(intDir, full.names = TRUE)
+              unlink(savedFiles[startsWith(basename(savedFiles), paste0(flName, "_", layerKey, "."))])
+            }
+          }
+
+          # fullFlName is set only if useSaved; otherwise readSaved is FALSE, so it is not used
+          if (!readSaved || !file.exists(fullFlName)){
+            message(paste0(flName, if (!useSaved) {
+              ": reproducible.useCache is FALSE, creating without saving..."
+            } else if (!readSaved) {
+              ": reproducible.useCache is \"overwrite\", creating again..."
+            } else {
+              " doesn't exist, creating..."
+            }))
             
             if (subDT[["dataType"]] == "mif"){ # FOR mif files
               ID <- as_id(subDT[["URL"]])
@@ -175,7 +213,7 @@ createDisturbanceList <- function(DT,
             # Save the layer if doesn't exist
             if (inherits(lay, "SpatVector") && terra::nrow(lay) == 0L) {
               message("Skipping write: empty SpatVector (", paste(DN, DC, CTS, sep = "/"), ")")
-            } else {
+            } else if (useSaved) {
               terra::writeVector(lay,
                                  filename = fullFlName,
                                  filetype = "ESRI Shapefile")
