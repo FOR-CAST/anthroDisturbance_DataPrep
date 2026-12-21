@@ -27,7 +27,7 @@ defineModule(sim, list(
   timeunit = "year",
   citation = list("citation.bib"),
   documentation = list("README.md", "anthroDisturbance_DataPrep.Rmd"), ## same file
-  reqdPkgs = list("FOR-CAST/anthroDisturbanceUtils", "crayon", "ggplot2", "googledrive", "R.utils",
+  reqdPkgs = list("FOR-CAST/anthroDisturbanceUtils (>= 0.0.1.9001)", "crayon", "ggplot2", "googledrive", "R.utils",
                   "PredictiveEcology/reproducible", "SpaDES.core (>=2.0.3.9002)",
                   "terra", "tictoc"),
   parameters = rbind(
