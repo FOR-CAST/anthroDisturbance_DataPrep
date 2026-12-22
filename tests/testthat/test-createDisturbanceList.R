@@ -840,3 +840,200 @@ test_that("createDisturbanceList() prepares and replaces a saved layer when repr
   expect_equal(k$calls$n, 3L)
   expect_length(list.files(k$dest, recursive = TRUE), 0L)
 })
+
+test_that("createDisturbanceList() leaves no saved layer when its write fails part way", {
+  skip_on_cran()
+  k <- cacheKeyFixture()
+  # a write that stops part way, as when a write fails: the files are written, the .shx is left
+  # empty, and the write stops with an error
+  f <- k$f
+  mockery::stub(f, "terra::writeVector", function(x, filename, ...) {
+    terra::writeVector(x, filename, ...)
+    file.create(sub("[.]shp$", ".shx", filename))
+    stop("write stopped part way")
+  })
+  expect_error(f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE), "write stopped part way")
+  # no file is left, under the final name or a temporary one
+  expect_length(list.files(k$dest, recursive = TRUE), 0L)
+  # the next call prepares the layer again, rather than reading a broken one back, and saves it
+  out <- k$f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE)
+  expect_equal(k$calls$n, 2L)
+  expect_equal(layerArea(out$forestry$cutblocks), 5000 * 5000)
+  expect_length(k$shp(), 1L)
+  expect_equal(layerArea(terra::vect(file.path(k$dest, k$shp()))), 5000 * 5000)
+})
+
+test_that("createDisturbanceList() saves a layer under its final name only, and does not read a killed write's files", {
+  skip_on_cran()
+  k <- cacheKeyFixture()
+  k$f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE)
+  saved <- list.files(k$dest, recursive = TRUE)
+  # a whole shapefile, and no temporary files
+  expect_true(all(c("shp", "shx", "dbf", "prj") %in% tools::file_ext(saved)))
+  expect_false(any(grepl(".part", saved, fixed = TRUE)))
+  # a killed write of the layer left temporary files and nothing under the final name: the next
+  # call prepares the layer again and saves it, and leaves those files, which may be another
+  # call's, as they are
+  stem <- sub("[.]shp$", "", k$shp())
+  unlink(file.path(k$dest, saved))
+  stale <- paste0(stem, ".part-nodeA-1-abc.", c("shp", "shx", "dbf"))
+  file.create(file.path(k$dest, stale))
+  k$f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE)
+  expect_equal(k$calls$n, 2L)
+  expect_setequal(list.files(k$dest, recursive = TRUE), c(saved, stale))
+  expect_equal(layerArea(terra::vect(file.path(k$dest, paste0(stem, ".shp")))), 5000 * 5000)
+  # reproducible.useCache "overwrite" removes the saved layer's files only, and leaves them too
+  withr::local_options(reproducible.useCache = "overwrite")
+  k$f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE)
+  expect_equal(k$calls$n, 3L)
+  expect_setequal(list.files(k$dest, recursive = TRUE), c(saved, stale))
+})
+
+test_that("createDisturbanceList() removes a killed write's temporary files once they are a day old", {
+  skip_on_cran()
+  k <- cacheKeyFixture()
+  k$f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE)
+  saved <- list.files(k$dest, recursive = TRUE)
+  stem <- sub("[.]shp$", "", k$shp())
+  # a write of the layer killed more than a day ago, with all its files older than a day; one of
+  # the layer under another key (as before an input changed), killed as long ago; and a write in
+  # progress, whose .shp, .shx and .dbf are recent and whose .prj is not
+  killed <- paste0(stem, ".part-nodeA-1-abc.", c("shp", "shx", "dbf", "prj"))
+  otherKey <- paste0(sub("_[^_]+$", "_0123456789abcdef", stem), ".part-nodeA-2-def.",
+                     c("shp", "dbf"))
+  live <- paste0(stem, ".part-nodeB-3-ghi.", c("shp", "shx", "dbf", "prj"))
+  file.create(file.path(k$dest, c(killed, otherKey, live)))
+  Sys.setFileTime(file.path(k$dest, c(killed, otherKey, live[4L])), Sys.time() - 25 * 3600)
+  # the next call reads the saved layer back, with no save, and removes the files of the two
+  # killed writes only
+  k$f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE)
+  expect_equal(k$calls$n, 1L)
+  expect_setequal(list.files(k$dest, recursive = TRUE), c(saved, live))
+})
+
+test_that("createDisturbanceList() leaves a killed write's temporary files when reproducible.useCache is FALSE", {
+  skip_on_cran()
+  k <- cacheKeyFixture()
+  k$f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE)
+  saved <- list.files(k$dest, recursive = TRUE)
+  stem <- sub("[.]shp$", "", k$shp())
+  # a write of the layer killed more than a day ago
+  killed <- paste0(stem, ".part-nodeA-1-abc.", c("shp", "shx", "dbf", "prj"))
+  file.create(file.path(k$dest, killed))
+  Sys.setFileTime(file.path(k$dest, killed), Sys.time() - 25 * 3600)
+  # with FALSE, the layer is prepared, and no file in its folder is read, written or removed
+  withr::local_options(reproducible.useCache = FALSE)
+  k$f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE)
+  expect_equal(k$calls$n, 2L)
+  expect_setequal(list.files(k$dest, recursive = TRUE), c(saved, killed))
+})
+
+test_that("createDisturbanceList() writes a saved layer under a temporary name of its own", {
+  skip_on_cran()
+  k <- cacheKeyFixture()
+  f <- k$f
+  written <- list()
+  mockery::stub(f, "terra::writeVector", function(x, filename, ...) {
+    written[[length(written) + 1L]] <<- list(file = basename(filename), layer = list(...)$layer)
+    terra::writeVector(x, filename, ...)
+  })
+  # a node name with characters that are replaced by "-" in the temporary name
+  mockery::stub(f, "Sys.info", function() c(sysname = "Linux", nodename = "node7.example_org"))
+  # the temporary name does not use R's random number generator
+  withr::local_seed(1L)
+  seed <- .Random.seed
+  f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE)
+  expect_identical(.Random.seed, seed)
+  withr::local_options(reproducible.useCache = "overwrite")
+  f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE)
+  stem <- sub("[.]shp$", "", basename(k$shp()))
+  # the node name, the process id and a random part
+  pattern <- paste0("^", stem, "[.]part-node7-example-org-", Sys.getpid(), "-[A-Za-z0-9]+[.]shp$")
+  expect_length(written, 2L)
+  for (w in written) {
+    expect_match(w$file, pattern)
+    # the layer inside the file is named after the final stem, not the temporary one
+    expect_identical(w$layer, stem)
+  }
+  expect_false(identical(written[[1L]]$file, written[[2L]]$file))
+})
+
+test_that("createDisturbanceList() removes an earlier layer's other files under the final name", {
+  skip_on_cran()
+  k <- cacheKeyFixture()
+  k$f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE)
+  saved <- list.files(k$dest, recursive = TRUE)
+  stem <- sub("[.]shp$", "", k$shp())
+  # an earlier layer under the same name left files that a new write does not make, and no .shp
+  unlink(file.path(k$dest, k$shp()))
+  file.create(file.path(k$dest, paste0(stem, c(".qix", ".sbn"))))
+  k$f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE)
+  expect_equal(k$calls$n, 2L)
+  expect_setequal(list.files(k$dest, recursive = TRUE), saved)
+})
+
+test_that("createDisturbanceList() leaves no saved layer when a rename fails", {
+  skip_on_cran()
+  k <- cacheKeyFixture()
+  f <- k$f
+  # the rename of the .shp, the last, fails
+  mockery::stub(f, "file.rename", function(from, to) {
+    if (any(endsWith(to, ".shp"))) return(rep(FALSE, length(from)))
+    base::file.rename(from, to)
+  })
+  expect_error(f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE), "Could not rename")
+  # the temporary files are removed; the files already renamed are left, without a .shp, so no
+  # layer counts as saved
+  left <- list.files(k$dest, recursive = TRUE)
+  expect_gt(length(left), 0L)
+  expect_false(any(endsWith(left, ".shp")))
+  expect_false(any(grepl(".part", left, fixed = TRUE)))
+  # the next call prepares the layer again and saves it whole, in place of those files
+  k$f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE)
+  expect_equal(k$calls$n, 2L)
+  saved <- list.files(k$dest, recursive = TRUE)
+  expect_true(all(c("shp", "shx", "dbf", "prj") %in% tools::file_ext(saved)))
+  expect_setequal(sub("[.][^.]+$", "", saved), sub("[.]shp$", "", k$shp()))
+})
+
+test_that("createDisturbanceList() stops when a write saves nothing", {
+  skip_on_cran()
+  k <- cacheKeyFixture()
+  f <- k$f
+  mockery::stub(f, "terra::writeVector", function(x, filename, ...) invisible(x))
+  expect_error(f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE), "did not write")
+  expect_length(list.files(k$dest, recursive = TRUE), 0L)
+})
+
+test_that("createDisturbanceList() renames the .shp of a saved layer last", {
+  skip_on_cran()
+  k <- cacheKeyFixture()
+  f <- k$f
+  renamedTo <- character()
+  mockery::stub(f, "file.rename", function(from, to) {
+    renamedTo <<- c(renamedTo, basename(to))
+    base::file.rename(from, to)
+  })
+  f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE)
+  expect_setequal(renamedTo, basename(list.files(k$dest, recursive = TRUE)))
+  expect_gt(length(renamedTo), 1L)
+  expect_match(renamedTo[length(renamedTo)], "[.]shp$")
+  expect_false(any(endsWith(renamedTo[-length(renamedTo)], ".shp")))
+})
+
+test_that("createDisturbanceList() leaves no temporary files when a write is interrupted", {
+  skip_on_cran()
+  k <- cacheKeyFixture()
+  f <- k$f
+  # the files are written, then the write is interrupted, as by Ctrl-C or a cancelled worker: an
+  # interrupt is not an error
+  mockery::stub(f, "terra::writeVector", function(x, filename, ...) {
+    terra::writeVector(x, filename, ...)
+    signalCondition(structure(class = c("interrupt", "condition"),
+                              list(message = "interrupted", call = NULL)))
+  })
+  res <- tryCatch(f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE),
+                  interrupt = function(cnd) "interrupted")
+  expect_identical(res, "interrupted")
+  expect_length(list.files(k$dest, recursive = TRUE), 0L)
+})
