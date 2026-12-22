@@ -54,7 +54,7 @@ jobs:
             any::tictoc
             any::fasterize
             github::PredictiveEcology/reproducible@91352a43faa17729735092b5f5f151af082f18b9
-            github::FOR-CAST/anthroDisturbanceUtils@7c846be45c7cd5cea48b233cd8c21fa45a3610a3
+            github::FOR-CAST/anthroDisturbanceUtils@8e0aaea826c12f85f92bf5fbc9dae289d137dea4
 
       - name: Run tests
         run: Rscript tests/run-tests.R
