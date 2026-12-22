@@ -21,7 +21,8 @@ createDisturbanceList <- function(DT,
   # prepares the layer again and replaces the saved one; FALSE (e.g., when another tool does the
   # caching) prepares the layer and neither reads nor writes a saved one (a prepared layer is
   # returned as it is, not read back from the file written), so no key is computed: digesting a
-  # rasterToMatch held in a file can mean reading the whole file.
+  # rasterToMatch held in a file can mean reading the whole file. The saved layers follow this
+  # global option only: the module's .useCache parameter has no effect on them.
   useCache <- getOption("reproducible.useCache", TRUE)
   useSaved <- !isFALSE(useCache)
   readSaved <- useSaved && !identical(useCache, "overwrite")
