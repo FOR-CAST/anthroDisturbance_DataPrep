@@ -29,6 +29,84 @@ createDisturbanceList <- function(DT,
     saKey <- reproducible::.robustDigest(studyArea)
     rtmKey <- reproducible::.robustDigest(rasterToMatch)
   }
+  # savedLayerFiles() lists the files of a saved layer: those named "<stem>.<ext>" after fullFlName
+  # ("<stem>.shp"), not the temporary files of a write ("<stem>.part-...")
+  savedLayerFiles <- function(fullFlName) {
+    stem <- tools::file_path_sans_ext(basename(fullFlName))
+    fls <- list.files(dirname(fullFlName), full.names = TRUE)
+    fls[startsWith(basename(fls), paste0(stem, ".")) &
+          !startsWith(basename(fls), paste0(stem, ".part"))]
+  }
+  # removeKilledWrites() removes, from a layer's folder, the temporary files of writes that were
+  # killed (see writeSavedLayer()). A write's files are named
+  # "<flName>_<key>.part-<node>-<process id>-<random>.<ext>", and those of one write are removed
+  # together once none of them has changed for 24 hours, as a write in progress keeps changing its
+  # files. Those of every key are removed, so that those of a key that has since changed are too
+  removeKilledWrites <- function(intDir, flName) {
+    fls <- list.files(intDir, full.names = TRUE)
+    rest <- substring(basename(fls), nchar(flName) + 2L)
+    isPart <- startsWith(basename(fls), paste0(flName, "_")) &
+      grepl("^[^.]+[.]part-[A-Za-z0-9-]+[.]", rest)
+    if (any(isPart)) {
+      writeId <- sub("^([^.]+[.]part-[A-Za-z0-9-]+)[.].*$", "\\1", rest[isPart])
+      age <- difftime(Sys.time(), file.mtime(fls[isPart]), units = "hours")
+      recent <- unique(writeId[is.na(age) | age <= 24])
+      unlink(fls[isPart][!writeId %in% recent])
+    }
+  }
+  # writeSavedLayer() writes a layer to be saved under a temporary name of its own,
+  # "<stem>.part-<node>-<process id>-<random>.<ext>" (the node name with characters other than
+  # letters, digits and "-" replaced by "-": runs on two machines can share the folder and a
+  # process id), then removes the other files under the final name (e.g., an earlier layer's
+  # sidecars or journal, which could be read with the new files) and renames each file written to
+  # "<stem>.<ext>", fullFlName last: a layer counts as saved once fullFlName exists, so a write
+  # that fails, is interrupted or is killed before it is complete never leaves that file. Only the
+  # temporary files are a call's own: one that fails or is interrupted removes them (on.exit()),
+  # and leaves any files it had already renamed, without fullFlName, for the next save of the
+  # layer to remove. A killed write's temporary files are never read, and removeKilledWrites()
+  # removes them. Two overlapping saves of the same layer are not coordinated: each can remove
+  # files under the final name that the other has renamed, so the layer can be left with files
+  # from both writes or, if one of them then stops, incomplete. A call can also stop at the check
+  # that fullFlName exists after its renames while the other call's save completes. Another format
+  # needs another extension in fullFlName and another filetype; `...` passes its options to
+  # terra::writeVector(), and the layer inside the file is named after the final stem.
+  writeSavedLayer <- function(lay, fullFlName, filetype, ...) {
+    stem <- tools::file_path_sans_ext(basename(fullFlName))
+    node <- gsub("[^A-Za-z0-9-]", "-", Sys.info()[["nodename"]])
+    tmpPrefix <- paste0(stem, ".part-", node, "-", Sys.getpid(), "-", basename(tempfile("")), ".")
+    tmpFiles <- function() {
+      fls <- list.files(dirname(fullFlName), full.names = TRUE)
+      fls[startsWith(basename(fls), tmpPrefix)]
+    }
+    done <- FALSE
+    on.exit(if (!done) unlink(tmpFiles()), add = TRUE)
+    terra::writeVector(lay,
+                       filename = file.path(dirname(fullFlName),
+                                            paste0(tmpPrefix, tools::file_ext(fullFlName))),
+                       filetype = filetype, layer = stem, ...)
+    tmp <- tmpFiles()
+    finals <- file.path(dirname(tmp),
+                        paste0(stem, ".", substring(basename(tmp), nchar(tmpPrefix) + 1L)))
+    isMain <- basename(finals) == basename(fullFlName)
+    if (!any(isMain)) {
+      stop("terra::writeVector() did not write ", tmpPrefix, tools::file_ext(fullFlName),
+           call. = FALSE)
+    }
+    # fullFlName first, so that no layer counts as saved while the others are removed
+    old <- savedLayerFiles(fullFlName)
+    unlink(old[basename(old) == basename(fullFlName)])
+    unlink(old)
+    for (i in c(which(!isMain), which(isMain))) {
+      if (!file.rename(tmp[i], finals[i])) {
+        stop("Could not rename ", tmp[i], " to ", basename(finals[i]), call. = FALSE)
+      }
+    }
+    if (!file.exists(fullFlName)) {
+      stop(fullFlName, " is missing after its files were renamed", call. = FALSE)
+    }
+    done <- TRUE
+    invisible(fullFlName)
+  }
 
   disturbanceList <- lapply(unique(DT[["dataName"]]), function(DN){
     dataClassDT <- lapply(unique(DT[["dataClass"]]), function(DC){
@@ -71,11 +149,14 @@ createDisturbanceList <- function(DT,
               c(keyVersion, saKey, rtmKey, unlist(reproducible::.robustDigest(as.list(subDT))))
             )
             fullFlName <- file.path(intDir, paste0(flName, "_", layerKey, ".shp"))
+            # before the layer is read or written
+            removeKilledWrites(intDir, flName)
             if (identical(useCache, "overwrite")) {
               # Remove the saved layer (all its files) before preparing it again: a layer prepared
-              # with no features is not saved, and the old one must not be left to be read back
-              savedFiles <- list.files(intDir, full.names = TRUE)
-              unlink(savedFiles[startsWith(basename(savedFiles), paste0(flName, "_", layerKey, "."))])
+              # with no features is not saved, and the old one must not be left to be read back.
+              # The temporary files of a write in progress (<flName>_<layerKey>.part-*) are left:
+              # they can be those of another call saving the layer
+              unlink(savedLayerFiles(fullFlName))
             }
           }
 
@@ -214,9 +295,7 @@ createDisturbanceList <- function(DT,
             if (inherits(lay, "SpatVector") && terra::nrow(lay) == 0L) {
               message("Skipping write: empty SpatVector (", paste(DN, DC, CTS, sep = "/"), ")")
             } else if (useSaved) {
-              terra::writeVector(lay,
-                                 filename = fullFlName,
-                                 filetype = "ESRI Shapefile")
+              writeSavedLayer(lay, fullFlName, filetype = "ESRI Shapefile")
             }
           } else {
             # Load the layer if exists
