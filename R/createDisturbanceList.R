@@ -67,9 +67,13 @@ createDisturbanceList <- function(DT,
   # layer to remove. A killed write's temporary files are never read, and removeKilledWrites()
   # removes them. Two overlapping saves of the same layer are not coordinated: each can remove
   # files under the final name that the other has renamed, so the layer can be left with files
-  # from both writes or, if one of them then stops, incomplete. A call can also stop at the check
-  # that fullFlName exists after its renames while the other call's save completes. Another format
-  # needs another extension in fullFlName and another filetype; `...` passes its options to
+  # from both writes or, if one of them then stops, incomplete. A layer they leave without its
+  # .shx, .dbf or .prj is prepared again on the next read; one missing only its .cpg is read back.
+  # A call can also stop at the check that fullFlName exists after its renames while the other
+  # call's save completes. A read during a save of the same layer is not coordinated either: a
+  # read that finds a sidecar missing can remove the files the save has just renamed, so that the
+  # save can stop at that check too, and the layer is then prepared again on a later read. Another
+  # format needs another extension in fullFlName and another filetype; `...` passes its options to
   # terra::writeVector(), and the layer inside the file is named after the final stem.
   writeSavedLayer <- function(lay, fullFlName, filetype, ...) {
     stem <- tools::file_path_sans_ext(basename(fullFlName))
@@ -162,11 +166,46 @@ createDisturbanceList <- function(DT,
           }
 
           # fullFlName is set only if useSaved; otherwise readSaved is FALSE, so it is not used
-          if (!readSaved || !file.exists(fullFlName)){
+          lay <- NULL
+          unreadable <- FALSE
+          if (readSaved && file.exists(fullFlName)) {
+            # Load the layer if exists. One that cannot be read, that lacks its .shx, .dbf or .prj
+            # (terra reads a shapefile without its .dbf or .prj, with no attributes or no CRS), or
+            # that is read with no features (no empty layer is saved) is broken, e.g., by a disk
+            # fault or other damage, by two saves of it at once, or by a read during a save: it is
+            # removed and prepared again, rather than failing every later run. A layer with no CRS
+            # is saved with no .prj, so it would be prepared again on every read. The module always
+            # gives rasterToMatch as a SpatRaster, to which the layers are projected; only a direct
+            # call with no rasterToMatch and a source with no CRS would prepare a layer again on
+            # every read. A broken layer's files are removed before the warning, which
+            # options(warn = 2) turns into an error
+            lay <- tryCatch({
+              if (endsWith(fullFlName, ".shp")) {
+                lacking <- setdiff(c("shx", "dbf", "prj"),
+                                   tools::file_ext(savedLayerFiles(fullFlName)))
+                if (length(lacking)) {
+                  stop("missing ", paste0(".", lacking, collapse = ", "), call. = FALSE)
+                }
+              }
+              savedLay <- terra::vect(fullFlName)
+              if (terra::nrow(savedLay) == 0L) stop("it has no features", call. = FALSE)
+              savedLay
+            }, error = function(e) {
+              unlink(savedLayerFiles(fullFlName))
+              warning("Could not read the saved layer ", fullFlName, " (", conditionMessage(e),
+                      "): removing it and preparing the layer again", call. = FALSE)
+              NULL
+            })
+            unreadable <- is.null(lay)
+            if (!unreadable) message(paste0(flName, " exists, returning..."))
+          }
+          if (is.null(lay)){
             message(paste0(flName, if (!useSaved) {
               ": reproducible.useCache is FALSE, creating without saving..."
             } else if (!readSaved) {
               ": reproducible.useCache is \"overwrite\", creating again..."
+            } else if (unreadable) {
+              " could not be read, creating again..."
             } else {
               " doesn't exist, creating..."
             }))
@@ -301,10 +340,6 @@ createDisturbanceList <- function(DT,
             } else if (useSaved) {
               writeSavedLayer(lay, fullFlName, filetype = "ESRI Shapefile")
             }
-          } else {
-            # Load the layer if exists
-            message(paste0(flName, " exists, returning..."))
-            lay <- terra::vect(fullFlName)
           }
           return(lay)
 })
