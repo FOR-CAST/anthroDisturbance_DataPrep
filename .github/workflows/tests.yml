@@ -87,23 +87,30 @@ jobs:
           if (length(missing)) install.packages(missing)
           RS
 
+      # helpers shared by the anthropogenic disturbance modules, at a fixed commit. The pin is a
+      # github:: line of its own, the form the pin sync rewrites, so that it stays the same as the
+      # one in test-module.yaml
       - name: Install anthroDisturbanceUtils
         env:
           GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
+          PINS: |
+            github::FOR-CAST/anthroDisturbanceUtils@8e0aaea826c12f85f92bf5fbc9dae289d137dea4
         run: |
           Rscript --vanilla - <<'RS'
           options(repos = c(CRAN = "https://packagemanager.posit.co/cran/__linux__/noble/2026-01-05"))
           if (!requireNamespace("remotes", quietly = TRUE)) install.packages("remotes")
-          # helpers shared by the anthropogenic disturbance modules, at a fixed commit
-          adu_sha <- "7c846be45c7cd5cea48b233cd8c21fa45a3610a3"
-          remotes::install_github("FOR-CAST/anthroDisturbanceUtils", ref = adu_sha,
-                                  upgrade = "never", force = TRUE)
-          # install_github() only warns when an install fails: stop unless the pin is installed
-          sha <- if (nzchar(system.file(package = "anthroDisturbanceUtils"))) {
-            utils::packageDescription("anthroDisturbanceUtils")$RemoteSha
+          pins <- sub("^github::", "", trimws(strsplit(Sys.getenv("PINS"), "\n")[[1]]))
+          pins <- pins[nzchar(pins)]
+          if (!length(pins)) stop("PINS lists no packages to install", call. = FALSE)
+          for (pin in pins) {
+            remotes::install_github(pin, upgrade = "never", force = TRUE)
           }
-          if (!identical(sha, adu_sha)) {
-            stop("anthroDisturbanceUtils is not installed at commit ", adu_sha, call. = FALSE)
+          # install_github() only warns when an install fails: stop unless every pin is installed
+          for (pin in pins) {
+            pkg <- sub("^[^/]+/([^@]+)@.*$", "\\1", pin)
+            sha <- sub("^.*@", "", pin)
+            got <- if (nzchar(system.file(package = pkg))) utils::packageDescription(pkg)$RemoteSha
+            if (!identical(got, sha)) stop(pkg, " is not installed at commit ", sha, call. = FALSE)
           }
           RS
 

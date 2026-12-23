@@ -27,7 +27,7 @@ defineModule(sim, list(
   timeunit = "year",
   citation = list("citation.bib"),
   documentation = list("README.md", "anthroDisturbance_DataPrep.Rmd"), ## same file
-  reqdPkgs = list("FOR-CAST/anthroDisturbanceUtils", "crayon", "ggplot2", "googledrive", "R.utils",
+  reqdPkgs = list("FOR-CAST/anthroDisturbanceUtils (>= 0.0.1.9001)", "crayon", "ggplot2", "googledrive", "R.utils",
                   "PredictiveEcology/reproducible", "SpaDES.core (>=2.0.3.9002)",
                   "terra", "tictoc"),
   parameters = rbind(
@@ -46,7 +46,9 @@ defineModule(sim, list(
     defineParameter(".seed", "list", list(), NA, NA,
                     "Named list of seeds to use for each event (names)."),
     defineParameter(".useCache", "logical", FALSE, NA, NA,
-                    "Should caching of events or module be used?"),
+                    paste0("Should caching of events or module be used? It has no effect on the ",
+                           "input layers that createDisturbanceList() saves and reads back: these ",
+                           "follow the option reproducible.useCache.")),
     defineParameter("studyAreaName", "character", "NT1", NA, NA,
                     "Name to be used to save interin disturbance layers, related to location"),
     defineParameter("checkDisturbanceProportions", "logical", FALSE, NA, NA,
