@@ -889,3 +889,73 @@ test_that("createDisturbanceList() leaves no temporary files when a write is int
   expect_identical(res, "interrupted")
   expect_length(list.files(k$dest, recursive = TRUE), 0L)
 })
+
+test_that("createDisturbanceList() prepares a saved layer again when it cannot be read", {
+  skip_on_cran()
+  k <- cacheKeyFixture()
+  k$f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE)
+  saved <- list.files(k$dest, recursive = TRUE)
+  # the saved layer is broken, as by a disk fault or other damage: its .shx is empty
+  file.create(file.path(k$dest, sub("[.]shp$", ".shx", k$shp())))
+  expect_warning(
+    out <- k$f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE),
+    paste0("Could not read the saved layer .*", gsub(".", "[.]", basename(k$shp()), fixed = TRUE))
+  )
+  expect_equal(k$calls$n, 2L)
+  expect_equal(layerArea(out$forestry$cutblocks), 5000 * 5000)
+  # it is saved again, whole, and read back by the next call
+  expect_setequal(list.files(k$dest, recursive = TRUE), saved)
+  out <- k$f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE)
+  expect_equal(k$calls$n, 2L)
+  expect_equal(layerArea(out$forestry$cutblocks), 5000 * 5000)
+})
+
+test_that("createDisturbanceList() prepares a saved layer again when it is read with no features", {
+  skip_on_cran()
+  k <- cacheKeyFixture()
+  k$f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE)
+  saved <- list.files(k$dest, recursive = TRUE)
+  # a shapefile with no records is left under the final name: no empty layer is saved, so it is
+  # broken
+  terra::writeVector(squareSA(5000)[0, ], file.path(k$dest, k$shp()), overwrite = TRUE)
+  expect_equal(terra::nrow(terra::vect(file.path(k$dest, k$shp()))), 0L)
+  expect_warning(
+    out <- k$f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE),
+    "Could not read the saved layer .*it has no features"
+  )
+  expect_equal(k$calls$n, 2L)
+  expect_equal(layerArea(out$forestry$cutblocks), 5000 * 5000)
+  # it is saved again, whole
+  expect_setequal(list.files(k$dest, recursive = TRUE), saved)
+  expect_equal(layerArea(terra::vect(file.path(k$dest, k$shp()))), 5000 * 5000)
+})
+
+test_that("createDisturbanceList() prepares a saved layer again when it lacks its .dbf", {
+  skip_on_cran()
+  k <- cacheKeyFixture()
+  k$f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE)
+  saved <- list.files(k$dest, recursive = TRUE)
+  # terra reads a shapefile without its .dbf, with no attributes; a layer left so, as two saves of
+  # it at once can leave it, is removed with a warning that names what is missing
+  unlink(file.path(k$dest, sub("[.]shp$", ".dbf", k$shp())))
+  expect_warning(
+    out <- k$f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE),
+    "Could not read the saved layer .*missing [.]dbf"
+  )
+  expect_equal(k$calls$n, 2L)
+  expect_equal(layerArea(out$forestry$cutblocks), 5000 * 5000)
+  # it is saved again, whole
+  expect_setequal(list.files(k$dest, recursive = TRUE), saved)
+})
+
+test_that("createDisturbanceList() removes a saved layer it cannot read before it warns", {
+  skip_on_cran()
+  k <- cacheKeyFixture()
+  k$f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE)
+  file.create(file.path(k$dest, sub("[.]shp$", ".shx", k$shp())))
+  # with warnings turned into errors, the call stops at the warning and leaves no broken files
+  withr::local_options(warn = 2)
+  expect_error(k$f(k$DT, k$dest, squareSA(5000), "UT", k$rtm, FALSE),
+               "Could not read the saved layer")
+  expect_length(list.files(k$dest, recursive = TRUE), 0L)
+})
